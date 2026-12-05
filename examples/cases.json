@@ -1,0 +1,198 @@
+{
+  "options": {
+    "now": "2026-12-06T12:00:00+08:00",
+    "policy": {
+      "maxAttempts": 3,
+      "baseDelayMs": 100,
+      "maxDelayMs": 5000,
+      "jitterRatio": 0,
+      "staleReadonlyAfterMs": 3600000
+    }
+  },
+  "cases": [
+    {
+      "id": "tx-payment-serial-conflict",
+      "description": "扣款事务在 SERIALIZABLE 下遭遇序列化冲突；支付副作用已执行但没有幂等键，中间件若整事务重试会重复扣款。",
+      "sql": "UPDATE accounts SET balance = balance - 100.00 WHERE id = 7",
+      "isolationLevel": "SERIALIZABLE",
+      "readSet": ["accounts:7"],
+      "writeSet": ["accounts:7", "ledger:tx-pay-001"],
+      "sideEffects": [
+        {
+          "id": "se-payment-charge",
+          "type": "payment",
+          "target": "payment-gateway",
+          "operation": "charge",
+          "status": "executed",
+          "idempotent": false,
+          "at": "2026-12-06T11:58:10+08:00",
+          "detail": "POST /v1/charges 已返回 201，扣款 100.00"
+        },
+        {
+          "id": "se-audit-append",
+          "type": "audit_log",
+          "target": "audit-service",
+          "operation": "append",
+          "status": "executed",
+          "idempotencyKey": "audit:tx-pay-001:append",
+          "at": "2026-12-06T11:58:11+08:00"
+        }
+      ],
+      "error": {
+        "code": "40001",
+        "sqlState": "40001",
+        "stage": "execute",
+        "message": "could not serialize access due to read/write dependencies among transactions",
+        "at": "2026-12-06T11:58:12+08:00"
+      },
+      "retryRecords": []
+    },
+    {
+      "id": "tx-inventory-deadlock",
+      "description": "库存扣减事务与订单事务互相持锁形成死锁（MySQL 1213），无外部副作用，可安全退避重试。",
+      "sql": "UPDATE inventory SET stock = stock - 1 WHERE sku = 'SKU-9'",
+      "isolationLevel": "REPEATABLE READ",
+      "readSet": ["inventory:SKU-9", "orders:SO-55"],
+      "writeSet": ["inventory:SKU-9"],
+      "sideEffects": [],
+      "error": {
+        "code": 1213,
+        "sqlState": "40001",
+        "stage": "execute",
+        "message": "Deadlock found when trying to get lock; try restarting transaction",
+        "at": "2026-12-06T11:59:20+08:00"
+      },
+      "retryRecords": []
+    },
+    {
+      "id": "tx-commit-unknown",
+      "description": "订单状态更新后等待 COMMIT 应答时连接被重置，提交是否生效未知；消息副作用带幂等键，但事务必须先对账。",
+      "sql": "UPDATE orders SET status = 'paid' WHERE id = 99",
+      "isolationLevel": "READ COMMITTED",
+      "readSet": ["orders:99"],
+      "writeSet": ["orders:99"],
+      "sideEffects": [
+        {
+          "id": "se-order-paid-event",
+          "type": "message_queue",
+          "target": "mq:order-events",
+          "operation": "publish",
+          "status": "executed",
+          "idempotencyKey": "evt-order-99-paid",
+          "at": "2026-12-06T11:57:00+08:00"
+        }
+      ],
+      "error": {
+        "code": "ECONNRESET",
+        "stage": "commit",
+        "message": "read ECONNRESET while waiting for COMMIT acknowledgement",
+        "at": "2026-12-06T11:57:02+08:00"
+      },
+      "retryRecords": []
+    },
+    {
+      "id": "tx-result-decode-failure",
+      "description": "读取事件行后解码 payload 失败（非法 UTF-8），属于确定性失败，重试只会再次解码失败。",
+      "sql": "SELECT id, payload FROM analytics.events WHERE id = 42",
+      "isolationLevel": "REPEATABLE READ",
+      "readSet": ["analytics.events:42"],
+      "writeSet": [],
+      "sideEffects": [],
+      "error": {
+        "code": "DECODE_FAILURE",
+        "stage": "decode",
+        "message": "Cannot decode column payload: invalid UTF-8 sequence at byte 128",
+        "at": "2026-12-06T11:56:00+08:00"
+      },
+      "retryRecords": []
+    },
+    {
+      "id": "tx-readonly-starved",
+      "description": "只读统计请求在 3 小时前遭遇序列化冲突，重试队列长期没有再次调度它；无写集无副作用，应立即重新入队。",
+      "sql": "SELECT COUNT(*) AS cnt FROM analytics.events WHERE day = '2026-12-05'",
+      "isolationLevel": "READ COMMITTED",
+      "readSet": ["analytics.events:2026-12-05"],
+      "writeSet": [],
+      "sideEffects": [],
+      "error": {
+        "code": "40001",
+        "sqlState": "40001",
+        "stage": "execute",
+        "message": "could not serialize access due to concurrent update",
+        "at": "2026-12-06T09:00:00+08:00"
+      },
+      "retryRecords": []
+    },
+    {
+      "id": "tx-coupon-idempotent-retry",
+      "description": "优惠券核销事务第二次失败（已有一条重试记录），所有外部通知都带稳定幂等键，允许按退避再次重试。",
+      "sql": "UPDATE coupons SET used_count = used_count + 1 WHERE code = 'SAVE10'",
+      "isolationLevel": "SERIALIZABLE",
+      "readSet": ["coupons:SAVE10"],
+      "writeSet": ["coupons:SAVE10"],
+      "sideEffects": [
+        {
+          "id": "se-coupon-notify",
+          "type": "notification",
+          "target": "notification-service",
+          "operation": "send",
+          "status": "executed",
+          "idempotencyKey": "notify:coupon:SAVE10:user-7",
+          "at": "2026-12-06T11:59:05+08:00"
+        }
+      ],
+      "error": {
+        "code": "SERIALIZATION_CONFLICT",
+        "stage": "execute",
+        "message": "serialization conflict detected by validator-injected canonical code",
+        "at": "2026-12-06T11:59:10+08:00"
+      },
+      "retryRecords": [
+        {
+          "attempt": 1,
+          "at": "2026-12-06T11:58:50+08:00",
+          "outcome": "failed",
+          "kind": "serialization_conflict",
+          "delayMs": 100
+        }
+      ]
+    },
+    {
+      "id": "tx-retry-budget-exhausted",
+      "description": "库存事务已尝试 3 次（初始 + 2 次重试），每次都是 PostgreSQL 死锁 40P01，预算耗尽应进死信。",
+      "sql": "UPDATE stock SET qty = qty - 1 WHERE product_id = 1001",
+      "isolationLevel": "READ COMMITTED",
+      "readSet": ["stock:1001"],
+      "writeSet": ["stock:1001"],
+      "sideEffects": [],
+      "error": {
+        "code": "40P01",
+        "sqlState": "40P01",
+        "stage": "execute",
+        "message": "deadlock detected",
+        "at": "2026-12-06T11:55:00+08:00"
+      },
+      "retryRecords": [
+        { "attempt": 1, "at": "2026-12-06T11:52:00+08:00", "outcome": "failed", "kind": "deadlock", "delayMs": 100 },
+        { "attempt": 2, "at": "2026-12-06T11:52:20+08:00", "outcome": "failed", "kind": "deadlock", "delayMs": 200 }
+      ]
+    },
+    {
+      "id": "tx-ddl-non-idempotent",
+      "description": "按日建表 DDL 在死锁后失败，语句没有 IF NOT EXISTS 标记，失败点可能已隐式提交，不能盲目重试。",
+      "sql": "CREATE TABLE metrics_2026_12_06 (id BIGINT PRIMARY KEY, payload JSONB)",
+      "isolationLevel": "READ COMMITTED",
+      "readSet": [],
+      "writeSet": [],
+      "sideEffects": [],
+      "error": {
+        "code": "40P01",
+        "sqlState": "40P01",
+        "stage": "execute",
+        "message": "deadlock detected while acquiring locks for DDL",
+        "at": "2026-12-06T11:54:00+08:00"
+      },
+      "retryRecords": []
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "name": "database-serialization-retry-eligibility-validator",
+  "version": "1.0.0",
+  "description": "Pure in-process validator for whole-transaction retries: classifies decode failures, deadlocks, serialization conflicts and unknown commit outcomes, and guards duplicate external side effects.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=24.16.0"
+  },
+  "bin": {
+    "retry-eligibility": "bin/retry-report.js"
+  },
+  "scripts": {
+    "test": "node --test",
+    "demo": "node examples/demo.js",
+    "report": "node bin/retry-report.js examples/cases.json"
+  },
+  "keywords": [
+    "transaction",
+    "retry",
+    "serialization-failure",
+    "deadlock",
+    "commit-unknown",
+    "idempotency",
+    "side-effects",
+    "node-test"
+  ],
+  "private": true
+}
